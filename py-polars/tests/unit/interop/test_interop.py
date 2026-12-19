@@ -557,6 +557,48 @@ def test_from_optional_not_available() -> None:
         pl.from_pandas(pd.Series([1, 2, 3]))
 
 
+def test_lazy_module_missing_attribute_after_import() -> None:
+    # https://github.com/pola-rs/polars/issues/31717
+    # numpy defines a `numpy._globals` submodule; importing through the proxy
+    # must not overwrite the proxy's own private state, or a later lookup of a
+    # missing attribute raises TypeError instead of AttributeError
+    from polars._dependencies import _LazyModule
+
+    proxy = _LazyModule("numpy", module_available=True)
+    assert proxy.zeros(1).tolist() == [0.0]
+    assert proxy._globals.__name__ == "numpy._globals"
+    assert hasattr(proxy, "definitely_not_a_numpy_attribute") is False
+    with pytest.raises(AttributeError, match="definitely_not_a_numpy_attribute"):
+        proxy.definitely_not_a_numpy_attribute  # noqa: B018
+
+
+def test_lazy_module_concurrent_first_use() -> None:
+    # https://github.com/pola-rs/polars/issues/31717
+    import threading
+
+    from polars._dependencies import _LazyModule
+
+    proxy = _LazyModule("numpy", module_available=True)
+    errors: list[Exception] = []
+    barrier = threading.Barrier(16)
+
+    def first_use() -> None:
+        barrier.wait()
+        try:
+            proxy.zeros(1)
+        except Exception as e:
+            errors.append(e)
+
+    threads = [threading.Thread(target=first_use) for _ in range(16)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert errors == []
+    assert hasattr(proxy, "definitely_not_a_numpy_attribute") is False
+
+
 def test_upcast_pyarrow_dicts() -> None:
     # https://github.com/pola-rs/polars/issues/1752
     tbls = [

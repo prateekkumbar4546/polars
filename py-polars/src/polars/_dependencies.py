@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 import sys
+import threading
 from functools import cache
 from importlib import import_module
 from importlib.util import find_spec
@@ -66,42 +67,66 @@ class _LazyModule(ModuleType):
             indicate if the referenced module is actually available (we will proxy it
             in both cases, but raise a helpful error when invoked if it doesn't exist).
         """
-        self._module_available = module_available
-        self._module_name = module_name
-        self._globals = globals()
+        # keep private state under names that cannot collide with attributes of
+        # the proxied module (eg: numpy defines a `numpy._globals` submodule, which
+        # previously overwrote the proxy's own `_globals` dict on first import,
+        # breaking any later `_import()` call); `_import()` also restores these
+        # entries after copying the proxied module's `__dict__` over our own
+        self.__dict__["_polars_lazy_state"] = (
+            module_name,
+            module_available,
+            globals(),
+            None,
+        )
+        self.__dict__["_polars_lazy_lock"] = threading.Lock()
         super().__init__(module_name)
 
     def _import(self) -> ModuleType:
-        # import the referenced module, replacing the proxy in this module's globals
-        module = import_module(self.__name__)
-        self._globals[self._module_name] = module
-        self.__dict__.update(module.__dict__)
-        return module
+        # serialise first use; concurrent threads must not race the import
+        with self.__dict__["_polars_lazy_lock"]:
+            module_name, module_available, module_globals, module = self.__dict__[
+                "_polars_lazy_state"
+            ]
+            if module is not None:
+                return module
+
+            # import the referenced module, replacing the proxy in this
+            # module's globals
+            module = import_module(module_name)
+            module_globals[module_name] = module
+            state = (module_name, module_available, module_globals, module)
+            lock = self.__dict__["_polars_lazy_lock"]
+            self.__dict__.update(module.__dict__)
+            self.__dict__["_polars_lazy_state"] = state
+            self.__dict__["_polars_lazy_lock"] = lock
+            return module
 
     def __getattr__(self, name: str) -> Any:
+        module_name, module_available, _, _ = self.__dict__["_polars_lazy_state"]
+
         # have "hasattr('__wrapped__')" return False without triggering import
         # (it's for decorators, not modules, but keeps "make doctest" happy)
         if name == "__wrapped__":
-            msg = f"{self._module_name!r} object has no attribute {name!r}"
+            msg = f"{module_name!r} object has no attribute {name!r}"
             raise AttributeError(msg)
 
         # accessing the proxy module's attributes triggers import of the real thing
-        if self._module_available:
+        if module_available:
             # import the module and return the requested attribute
             module = self._import()
             return getattr(module, name)
 
         # user has not installed the proxied/lazy module
         elif name == "__name__":
-            return self._module_name
+            return module_name
         elif re.match(r"^__\w+__$", name) and name != "__version__":
             # allow some minimal introspection on private module
             # attrs to avoid unnecessary error-handling elsewhere
             return None
         else:
             # all other attribute access raises a helpful exception
-            pfx = self._mod_pfx.get(self._module_name, "")
-            msg = f"{pfx}{name} requires {self._module_name!r} module to be installed"
+            pfx = self._mod_pfx.get(module_name, "")
+            msg = f"{pfx}{name} requires {module_name!r} module to be installed"
             raise ModuleNotFoundError(msg) from None
 
 
